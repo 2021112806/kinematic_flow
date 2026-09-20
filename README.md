@@ -225,7 +225,7 @@ bash eval/compute_id.sh
 
 ```
 ArticFlow/
-├── model/
+├── models/
 │   ├── geometry_vae/           # Stage 1: VAE encoder/decoder
 │   ├── geometry_flow/          # Stage 2: geometry flow matching
 │   │   ├── flow_matching.py    # CFM / OT scheduler

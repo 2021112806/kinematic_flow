@@ -263,8 +263,8 @@ self.model.sampling_timesteps = 50  # 原来是1000
 
 ## 📚 相关文件
 
-- 核心实现: `model/Flow/flow_matching.py`
-- 方案1实现: `model/Flow/flow_matching_scheme1.py`
+- 核心实现: `models/Flow/flow_matching.py`
+- 方案1实现: `models/Flow/flow_matching_scheme1.py`
 - 配置文件: `configs/2_Diff/train_with_flow_matching_scheme1.yaml`
 - 主训练脚本: `2_train_diff.py` (无需修改)
 
