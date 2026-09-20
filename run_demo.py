@@ -1,5 +1,5 @@
 """
-KinemaFlow Interactive Demo
+ArticFlow Interactive Demo
 Run: python run_demo.py --config configs/stage3_kinematics/text-eval.yaml
 """
 from utils import parse_config_from_args
@@ -23,10 +23,13 @@ if __name__ == '__main__':
     multiprocessing.set_start_method("spawn")
 
     print("=" * 60)
-    print("KinemaFlow Interactive Demo")
+    print("ArticFlow Interactive Demo")
     print("Enter text prompts to generate articulated 3D objects.")
-    print("Physical Plausibility Rectification: ENABLED")
-    print(f"  Rectification scale: {config.get('rectification_scale', 1.5)}")
+    if config.get('residual_corrector_checkpoint_path', None):
+        print("Stage II Residual Rectification: ENABLED")
+        print(f"  Corrector checkpoint: {config['residual_corrector_checkpoint_path']}")
+    else:
+        print("Stage II Residual Rectification: disabled (no corrector checkpoint)")
     print("Type 'quit' or Ctrl+C to exit.")
     print("=" * 60)
 

@@ -1,8 +1,9 @@
 """
-KinemaFlow Evaluation Suite
-Metrics: FID, Chamfer Distance (CD), CLIP Score, Visual Quality Score (VQS),
-         Collision Rate (CR), Inference Latency
-Based on KinemaFlow paper Section 4.1
+ArticFlow Evaluation Suite
+Metrics: FID, Chamfer Distance (CD), CLIP Score,
+         Boundary Collision Rate (BCR), Mesh Collision Rate (MCR),
+         Mean Penetration Depth (MPD)
+Based on the ArticFlow paper (ICASSP 2027) Section 3.1
 """
 import torch
 import numpy as np
@@ -152,7 +153,7 @@ def evaluate_all(pred_dir: Path, gt_dir: Path, output_path: Path,
 
     # 3. Efficiency estimation
     results['efficiency'] = {
-        'note': 'Measured on single NVIDIA RTX 4090; ~200s end-to-end for KinemaFlow'
+        'note': 'Measured on a single NVIDIA RTX 4090 with the ArticFlow pipeline'
     }
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -163,7 +164,7 @@ def evaluate_all(pred_dir: Path, gt_dir: Path, output_path: Path,
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='KinemaFlow Evaluation')
+    parser = argparse.ArgumentParser(description='ArticFlow Evaluation')
     parser.add_argument('--pred_dir', type=str, required=True,
                         help='Directory containing generated .dat files')
     parser.add_argument('--gt_dir', type=str, default='',

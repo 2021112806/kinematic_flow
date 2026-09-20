@@ -1,5 +1,8 @@
-# Physical Plausibility Flow Rectification
-# Based on KinemaFlow paper Sec 3.3: swept signed-distance energy + predictor-corrector
+# ArticFlow Stage II: SDF-guided Residual Physical Rectification
+# Frozen-SDF penetration energy + separately trained part-wise residual
+# corrector for joint axes / joint limits (paper Sec. 2.3, Eq. 6-9).
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -268,41 +271,292 @@ class SweptCollisionEnergy(nn.Module):
         return total_E / (n_states * max(len(non_adjacent_pairs), 1))
 
 
-class PhysicalRectifier:
-    """Predictor-Corrector for physical plausibility during flow matching inference.
+class DifferentiableArticulation(nn.Module):
+    """Differentiable forward kinematics for Stage II gradient cues.
 
-    Implements Eq. 9: x̂ = x - γ ∇E_phys(x)
-    Applied during early/middle solver steps (first 80%), disabled near end.
+    Mirrors utils.por_cuda.get_trans_matrix in autograd-friendly float32:
+    each part transform at ratio r is
+        M(r) = Rot(origin, axis, r_min + r*(r_max - r_min))
+             @ Trans(axis, p_min + r*(p_max - p_min))
+    with limits laid out as [p_min, p_max, r_min, r_max].
     """
 
-    def __init__(self, pebe: PEBE, energy: SweptCollisionEnergy,
-                 guidance_scale: float = 1.5, active_ratio: float = 0.8):
-        self.pebe = pebe
-        self.energy = energy
-        self.guidance_scale = guidance_scale
-        self.active_ratio = active_ratio
+    def forward(self, parent_pos: List[int], axes: Tensor, limits: Tensor,
+                origins: Tensor, ratios: Tensor) -> List[Dict[int, Tensor]]:
+        """Build per-state SE(3) transforms.
 
-    @torch.enable_grad()
-    def correct(self, latent_codes: Tensor, primitives: List[Dict[str, Tensor]],
-                transforms_per_state: List[Dict[int, Tensor]],
-                parent_indices: List[int], step: int, total_steps: int) -> Tensor:
-        """Apply corrector step if within active window.
+        Args:
+            parent_pos: [N] position of each part's parent within the node
+                list, or -1 when the parent is not part of the list (e.g. the
+                dropped root token), in which case no composition is applied.
+                Node order must be topological (parents before children).
+            axes:   [N, 3] joint axes (differentiable).
+            limits: [N, 4] joint limits [p_min, p_max, r_min, r_max] (differentiable).
+            origins: [N, 3] joint origins (constant).
+            ratios: [S] articulation-state sampling ratios in [0, 1].
 
         Returns:
-            corrected_latent: Tensor [B, D] after gradient correction
+            list of {part position: [4, 4]} per state, composed with parent transforms.
         """
-        if step / max(total_steps, 1) >= self.active_ratio:
-            return latent_codes
+        n_parts = axes.shape[0]
 
-        latent_codes = latent_codes.detach().requires_grad_(True)
+        transforms_per_state = []
+        for ratio in ratios:
+            M_dict = {i: self._part_transform(axes[i], limits[i], origins[i], ratio)
+                      for i in range(n_parts)}
+            for i in range(n_parts):
+                fa = parent_pos[i]
+                if fa >= 0:
+                    M_dict[i] = M_dict[i] @ M_dict[fa]
+            transforms_per_state.append(M_dict)
+        return transforms_per_state
 
-        E_phys = self.energy(primitives, transforms_per_state, parent_indices)
-        if E_phys.sum() == 0:
-            return latent_codes.detach()
+    @staticmethod
+    def _part_transform(axis: Tensor, limit: Tensor, origin: Tensor, ratio: Tensor) -> Tensor:
+        device, dtype = axis.device, axis.dtype
+        distance = limit[0] + (limit[1] - limit[0]) * ratio
+        angle = limit[2] + (limit[3] - limit[2]) * ratio
 
-        grad = torch.autograd.grad(E_phys.sum(), latent_codes,
-                                   retain_graph=False, create_graph=False)[0]
+        Mt = torch.eye(4, device=device, dtype=dtype)
+        Mt[:3, 3] = axis * distance
 
+        d = axis / axis.norm(p=2).clamp_min(1e-12)
+        K = torch.stack([
+            torch.stack([d.new_zeros(()), -d[2], d[1]]),
+            torch.stack([d[2], d.new_zeros(()), -d[0]]),
+            torch.stack([-d[1], d[0], d.new_zeros(())]),
+        ])
+        R = torch.eye(3, device=device, dtype=dtype) \
+            + torch.sin(angle) * K + (1 - torch.cos(angle)) * (K @ K)
+
+        Mr = torch.eye(4, device=device, dtype=dtype)
+        Mr[:3, :3] = R
+        T = torch.eye(4, device=device, dtype=dtype)
+        T[:3, 3] = -origin
+        T_inv = torch.eye(4, device=device, dtype=dtype)
+        T_inv[:3, 3] = origin
+        return T_inv @ Mr @ T @ Mt
+
+
+def sample_surface_points(mu: Tensor, S: Tensor, num_samples: int) -> Tensor:
+    """Sample points around primitive surfaces (mu [K,3], S [K,3,3])."""
+    K = mu.shape[0]
+    per_prim = max(num_samples // K, 1)
+    L = torch.linalg.cholesky(S)
+    noise = torch.randn(K, per_prim, 3, device=mu.device, dtype=mu.dtype)
+    pts = mu.unsqueeze(1) + (L.unsqueeze(1) @ noise.unsqueeze(-1)).squeeze(-1)
+    return pts.reshape(-1, 3)[:num_samples]
+
+
+def penetration_energy(primitives: List[Dict[str, Tensor]],
+                       transforms_per_state: List[Dict[int, Tensor]],
+                       parent_pos: List[int],
+                       num_samples: int = 256) -> Tensor:
+    """Swept penetration energy E_pen(y) (paper Eq. 6).
+
+    For every sampled articulation state and every unordered non-adjacent
+    part pair (i, j), samples surface points of each part and averages the
+    truncated signed distance [-phi]_+ of the other part's frozen SDF.
+
+    Args:
+        primitives: list of PEBE outputs ('mu' [1,K,3], 'S' [1,K,3,3],
+            'epsilon' [1,K]) per part.
+        transforms_per_state: list of {part position: [4, 4]} SE(3) transforms.
+        parent_pos: [N] parent position per part (-1 = parent not in the list);
+            parent-child pairs are excluded from evaluation.
+        num_samples: surface points sampled per part and state.
+
+    Returns:
+        Scalar E_pen, differentiable w.r.t. the transforms.
+    """
+    n_parts = len(primitives)
+    pair_energies = []
+    for transforms in transforms_per_state:
+        for i in range(n_parts):
+            for j in range(i + 1, n_parts):
+                if parent_pos[i] == j or parent_pos[j] == i:
+                    continue
+                pair_energies.append(
+                    _pair_penetration(primitives[i], primitives[j],
+                                      transforms[i], transforms[j], num_samples)
+                )
+    if not pair_energies:
+        return torch.zeros((), device=primitives[0]['mu'].device)
+    return torch.stack(pair_energies).mean()
+
+
+def _pair_penetration(prim_i: Dict[str, Tensor], prim_j: Dict[str, Tensor],
+                      T_i: Tensor, T_j: Tensor, num_samples: int) -> Tensor:
+    """Average [-phi]_+ between two parts at one articulation state, both directions."""
+    mu_i, S_i = transform_primitive(prim_i['mu'][0], prim_i['S'][0], T_i)
+    mu_j, S_j = transform_primitive(prim_j['mu'][0], prim_j['S'][0], T_j)
+
+    pts_i = sample_surface_points(mu_i, S_i, num_samples)
+    phi_j = part_sdf(pts_i.unsqueeze(0), mu_j.unsqueeze(0), S_j.unsqueeze(0),
+                     prim_j['epsilon'][0].unsqueeze(0))
+    pen_ij = F.relu(-phi_j).mean()
+
+    pts_j = sample_surface_points(mu_j, S_j, num_samples)
+    phi_i = part_sdf(pts_j.unsqueeze(0), mu_i.unsqueeze(0), S_i.unsqueeze(0),
+                     prim_i['epsilon'][0].unsqueeze(0))
+    pen_ji = F.relu(-phi_i).mean()
+
+    return (pen_ij + pen_ji) / 2
+
+
+def compute_primitives(pebe: PEBE, zs: List[Tensor]) -> List[Dict[str, Tensor]]:
+    """Run the frozen PEBE on per-part latent codes.
+
+    Args:
+        pebe: frozen PEBE module.
+        zs: list of [768] or [1, 768] latent codes (one per part).
+
+    Returns:
+        list of {'mu': [1,K,3], 'S': [1,K,3,3], 'epsilon': [1,K]} per part.
+    """
+    pebe.eval()
+    primitives = []
+    for z in zs:
+        z = z.reshape(1, -1)
         with torch.no_grad():
-            corrected = latent_codes - self.guidance_scale * grad
-        return corrected
+            prim = pebe(z)
+        primitives.append({k: v for k, v in prim.items()})
+    return primitives
+
+
+def penetration_energy_and_grad(primitives: List[Dict[str, Tensor]],
+                                parent_pos: List[int], axes: Tensor,
+                                limits: Tensor, origins: Tensor,
+                                n_states: int = 5, num_samples: int = 256
+                                ) -> Tuple[Tensor, Tensor, Tensor]:
+    """Collision-aware response r_col(y) = [E_pen, grad_y E_pen] (paper Eq. 6-7).
+
+    The energy and its gradient are detached, so the corrector can be trained
+    without second-order derivatives.
+
+    Returns:
+        (E_pen detached [()], grad w.r.t. axes [N,3] detached,
+         grad w.r.t. limits [N,4] detached), all on axes.device.
+    """
+    device = axes.device
+    axes = axes.detach().to(device).requires_grad_(True)
+    limits = limits.detach().to(device).requires_grad_(True)
+    ratios = torch.linspace(0.0, 1.0, n_states, device=device)
+
+    fk = DifferentiableArticulation()
+    transforms_per_state = fk(parent_pos, axes, limits, origins.to(device), ratios)
+    E = penetration_energy(primitives, transforms_per_state, parent_pos, num_samples)
+
+    if E.requires_grad:
+        g_axes, g_limits = torch.autograd.grad(E, [axes, limits], allow_unused=True)
+        g_axes = g_axes if g_axes is not None else torch.zeros_like(axes)
+        g_limits = g_limits if g_limits is not None else torch.zeros_like(limits)
+    else:
+        g_axes = torch.zeros_like(axes)
+        g_limits = torch.zeros_like(limits)
+    return E.detach(), g_axes.detach(), g_limits.detach()
+
+
+class ResidualCorrector(nn.Module):
+    """SDF-guided residual corrector R_psi (paper Eq. 8).
+
+    A shared part-wise MLP maps per-part features
+        [a_i (3), l_i (4), grad_{a_i} E (3), grad_{l_i} E (4), E (1)] = 15 dims
+    to a residual update [Delta a_i (3), Delta l_i (4)]. After correction the
+    joint axes are re-normalized and the joint limits are projected back to
+    their valid ranges; part geometry is never modified.
+    """
+
+    def __init__(self, hidden_dim: int = 256, prismatic_bound: float = 0.5,
+                 revolute_bound: float = math.pi):
+        super().__init__()
+        self.prismatic_bound = prismatic_bound
+        self.revolute_bound = revolute_bound
+        self.net = nn.Sequential(
+            nn.Linear(15, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 7),
+        )
+
+    def forward(self, axes: Tensor, limits: Tensor, grad_axes: Tensor,
+                grad_limits: Tensor, energy: Tensor) -> Tuple[Tensor, Tensor]:
+        n_parts = axes.shape[0]
+        e = energy.reshape(1).expand(n_parts, 1)
+        x = torch.cat([axes, limits, grad_axes, grad_limits, e], dim=-1)
+        delta = self.net(x)
+        return delta[:, :3], delta[:, 3:]
+
+    def correct(self, axes: Tensor, limits: Tensor, grad_axes: Tensor,
+                grad_limits: Tensor, energy: Tensor) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+        """y' = y + Delta y with axis renormalization and limit projection (Eq. 8)."""
+        d_axes, d_limits = self.forward(axes, limits, grad_axes, grad_limits, energy)
+        axes_new = axes + d_axes
+        axes_new = axes_new / axes_new.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        limits_new = self._project_limits(limits + d_limits)
+        return axes_new, limits_new, d_axes, d_limits
+
+    def _project_limits(self, limits: Tensor) -> Tensor:
+        p = limits[:, :2].clamp(-self.prismatic_bound, self.prismatic_bound)
+        r = limits[:, 2:].clamp(-self.revolute_bound, self.revolute_bound)
+        p = torch.stack([torch.minimum(p[:, 0], p[:, 1]),
+                         torch.maximum(p[:, 0], p[:, 1])], dim=-1)
+        r = torch.stack([torch.minimum(r[:, 0], r[:, 1]),
+                         torch.maximum(r[:, 0], r[:, 1])], dim=-1)
+        return torch.cat([p, r], dim=-1)
+
+
+def rectification_loss(E_corrected: Tensor, d_axes: Tensor, d_limits: Tensor,
+                       alpha: float) -> Tensor:
+    """L_rect = E_pen(y') + alpha * ||Delta y||_2^2 (paper Eq. 9)."""
+    return E_corrected + alpha * (d_axes.pow(2).sum() + d_limits.pow(2).sum())
+
+
+def articulation_state_from_nodes(nodes: List[dict]) -> Tuple[Tensor, Tensor, Tensor, List[int]]:
+    """Pack the rectifiable articulation state y = {a_i, l_i} from processed nodes.
+
+    Returns:
+        (axes [N,3], limits [N,4], origins [N,3], parent_pos [N]) where
+        parent_pos maps each part to its parent's position in the node list
+        (-1 when the parent is not in the list, e.g. the dropped root token).
+    """
+    axes = torch.tensor([n['joint_data_direction'] for n in nodes], dtype=torch.float32)
+    limits = torch.tensor([n['limit'] for n in nodes], dtype=torch.float32)
+    origins = torch.tensor([n['joint_data_origin'] for n in nodes], dtype=torch.float32)
+    dfns = [int(n.get('dfn', i)) for i, n in enumerate(nodes)]
+    pos_of_dfn = {d: i for i, d in enumerate(dfns)}
+    parent_pos = [pos_of_dfn.get(int(n.get('dfn_fa', 0)), -1) for n in nodes]
+    return axes, limits, origins, parent_pos
+
+
+def apply_corrected_state(nodes: List[dict], axes_new: Tensor,
+                          limits_new: Tensor) -> List[dict]:
+    """Write corrected joint axes / limits back into processed node dicts."""
+    axes_list = axes_new.detach().cpu().tolist()
+    limits_list = limits_new.detach().cpu().tolist()
+    for node, axis, limit in zip(nodes, axes_list, limits_list):
+        node['joint_data_direction'] = axis
+        node['limit'] = limit
+    return nodes
+
+
+@torch.no_grad()
+def rectify_nodes(corrector: ResidualCorrector, pebe: PEBE, nodes: List[dict],
+                  device: torch.device, n_states: int = 5,
+                  num_samples: int = 256) -> List[dict]:
+    """Stage II entry point: rectify the articulation state of generated nodes.
+
+    Computes the collision-aware response with the frozen SDF, applies the
+    trained residual corrector, and writes the corrected joint axes / limits
+    back into the nodes. Part geometry (latent codes, meshes) is unchanged.
+    """
+    axes, limits, origins, parent_pos = articulation_state_from_nodes(nodes)
+    axes, limits, origins = axes.to(device), limits.to(device), origins.to(device)
+    primitives = compute_primitives(pebe, [n['z'].to(device) for n in nodes])
+    E, g_axes, g_limits = penetration_energy_and_grad(
+        primitives, parent_pos, axes, limits, origins,
+        n_states=n_states, num_samples=num_samples,
+    )
+    axes_new, limits_new, _, _ = corrector.correct(axes, limits, g_axes, g_limits, E)
+    return apply_corrected_state(nodes, axes_new, limits_new)
